@@ -1,0 +1,162 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build-apk.yml']
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Prepare Android project
+        run: |
+          for f in index.html style.css script.js icon-192.png; do
+            test -f "$f" || { echo "::error::$f not found in the main folder of the repository"; exit 1; }
+          done
+          mkdir -p app/assets app/res/mipmap-xxxhdpi app/src app/classes app/dex
+          cp index.html style.css script.js icon-192.png app/assets/
+          cp icon-192.png app/res/mipmap-xxxhdpi/ic_launcher.png
+
+          # printing and backup download inside the APK
+          cat >> app/assets/script.js <<'EOF'
+
+          if (window.Android) {
+            window.print = () => Android.print();
+            actions.export = () => Android.save(`dokanpro-backup-${today()}.json`, JSON.stringify(db));
+          }
+          EOF
+
+          cat > app/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.dokanpro.app">
+            <application android:label="DokanPro" android:icon="@mipmap/ic_launcher">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:windowSoftInputMode="adjustResize"
+                  android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/MainActivity.java <<'EOF'
+          package com.dokanpro.app;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.print.PrintAttributes;
+          import android.print.PrintManager;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+            private WebView web;
+            private ValueCallback<Uri[]> picker;
+            private String backup;
+
+            @Override
+            protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              getWindow().setStatusBarColor(0xFF111B45);
+              web = new WebView(this);
+              setContentView(web);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.addJavascriptInterface(new Bridge(), "Android");
+              web.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                  if (picker != null) picker.onReceiveValue(null);
+                  picker = cb;
+                  Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  startActivityForResult(i, 1);
+                  return true;
+                }
+              });
+              web.loadUrl("file:///android_asset/index.html");
+            }
+
+            class Bridge {
+              @JavascriptInterface
+              public void print() {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    PrintManager pm = (PrintManager) getSystemService(PRINT_SERVICE);
+                    pm.print("DokanPro", web.createPrintDocumentAdapter("DokanPro"),
+                        new PrintAttributes.Builder().build());
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public void save(String name, String data) {
+                backup = data;
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType("application/json");
+                i.putExtra(Intent.EXTRA_TITLE, name);
+                startActivityForResult(i, 2);
+              }
+            }
+
+            @Override
+            protected void onActivityResult(int code, int result, Intent data) {
+              Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
+              if (code == 1 && picker != null) {
+                picker.onReceiveValue(uri == null ? null : new Uri[] { uri });
+                picker = null;
+              }
+              if (code == 2 && uri != null && backup != null) {
+                try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                  out.write(backup.getBytes("UTF-8"));
+                  Toast.makeText(this, "Backup saved", Toast.LENGTH_SHORT).show();
+                } catch (Exception e) {
+                  Toast.makeText(this, "Backup failed", Toast.LENGTH_LONG).show();
+                }
+              }
+            }
+          }
+          EOF
+
+      - name: Create signing key (first run only)
+        run: |
+          if [ ! -f dokanpro.keystore ]; then
+            keytool -genkeypair -keystore dokanpro.keystore -alias dokanpro -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass dokanpro123 -keypass dokanpro123 -dname "CN=DokanPro"
+            git config user.name github-actions
+            git config user.email github-actions@users.noreply.github.com
+            git add dokanpro.keystore
+            git commit -m "Add APK signing key"
+            git push
+          fi
+
+      - name: Build APK
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          JAR=$(ls -d $ANDROID_HOME/platforms/android-* | sort -V | tail -1)/android.jar
+          $BT/aapt2 compile --dir app/res -o app/res.zip
+          $BT/aapt2 link -o app/base.apk -I $JAR --manifest app/AndroidManifest.xml -A app/assets \
+            --min-sdk-version 24 --target-sdk-version 34 \
+            --version-code ${{ github.run_number }} --version-name 1.0 app/res.zip
+          javac -source 8 -target 8 -classpath $JAR -d app/classes app/src/MainActivity.java
+          $BT/d8 --min-api 24 --lib $JAR --output app/dex $(find app/classes -name '*.class')
+          zip -j app/base.apk app/dex/classes.dex
+          $BT/zipalign -f 4 app/base.apk app/aligned.apk
+          $BT/apksigner sign --ks dokanpro.keystore --ks-pass pass:dokanpro123 --key-pass pass:dokanpro123 \
+            --out DokanPro.apk app/aligned.apk
+
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" DokanPro.apk --title "DokanPro v${{ github.run_number }}" --notes "DokanPro Android app"
